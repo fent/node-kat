@@ -78,25 +78,19 @@ describe('Try to concat a nonexistant file with continueOnErr', () => {
       });
 
       it('Handles a stream error before length inference finishes', (done) => {
-        const originalStat = fs.stat;
+        const originalStat = fs.promises.stat;
         const stream = fs.createReadStream(file1);
-        (
-          fs as unknown as {
-            stat: (
-              file: fs.PathLike,
-              callback: (err: Error | null, stat?: fs.Stats) => void,
-            ) => void;
-          }
-        ).stat = (file, callback) => {
+        fs.promises.stat = ((file: fs.PathLike) => {
           if (file === stream.path) {
-            setTimeout(() => {
-              (fs as unknown as { stat: typeof fs.stat }).stat = originalStat;
-              callback(null, { isFile: () => true, size: 6 } as fs.Stats);
-            }, 20);
-          } else {
-            originalStat(file, callback);
+            return new Promise<fs.Stats>((resolve) => {
+              setTimeout(() => {
+                fs.promises.stat = originalStat;
+                resolve({ isFile: () => true, size: 6 } as fs.Stats);
+              }, 20);
+            });
           }
-        };
+          return originalStat(file);
+        }) as unknown as typeof fs.promises.stat;
 
         const kat = new Kat(stream, file2, { continueOnErr: true });
         let data = '';

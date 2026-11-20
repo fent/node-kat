@@ -26,9 +26,6 @@
     "test:unit": "mocha --require ts-node/register --ignore test/export-test.ts test/*-test.ts",
     "test:package": "mocha --require ts-node/register test/export-test.ts"
   },
-  "dependencies": {
-    "queue2": "^0.3.1"
-  },
   "devDependencies": {
     "@biomejs/biome": "^2.5.15",
     "@types/mocha": "^10.0.10",

@@ -43,6 +43,22 @@ describe('Concat 2 files', () => {
     });
   });
 
+  it('Handles multiple add() calls while processing', (done) => {
+    const kat = new Kat();
+    kat.add(file1);
+    kat.add(file2);
+    let data = '';
+
+    kat.on('data', (chunk: Buffer | string) => {
+      data += chunk.toString();
+    });
+
+    kat.on('end', () => {
+      assert.equal(data, 'hello\nworld!!\n');
+      done();
+    });
+  });
+
   describe('Use custom encoding', () => {
     it('Data matches encoding', (done) => {
       const kat = new Kat(file1, file2, { encoding: 'utf8' });
@@ -245,6 +261,26 @@ describe('Concat 2 files', () => {
             assert.equal(data, 'world!!\n');
             done();
           });
+        });
+      });
+
+      it('Treats a non-file read stream as unsized', (done) => {
+        const originalStat = fs.promises.stat;
+        fs.promises.stat = (async () => {
+          fs.promises.stat = originalStat;
+          return { isFile: () => false };
+        }) as unknown as typeof fs.promises.stat;
+
+        const stream = fs.createReadStream(file1);
+        const kat = new Kat(stream);
+        let data = '';
+
+        kat.on('data', (chunk: Buffer | string) => {
+          data += chunk.toString();
+        });
+        kat.on('end', () => {
+          assert.equal(data, 'hello\n');
+          done();
         });
       });
     });

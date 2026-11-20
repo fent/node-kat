@@ -2,16 +2,35 @@ import fs from 'node:fs';
 import { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import Queue2 from 'queue2';
+import Queue from './queue';
 
 type KatOptions = Kat.KatOptions;
 type KatFile = Kat.KatFile;
 type StreamData = Kat.StreamData;
-type OpenQueue = Queue2<
-  [file: string | Readable],
-  | [isFile: true, file: string, size: number]
-  | [isFile: false, file: string | Readable, size: number | undefined]
->;
+/**
+ * An input queued for statting/inspection. `injected` is true for entries
+ * expanded from a directory so `allowFiles: false` still permits them.
+ */
+interface PendingItem {
+  file: string | Readable;
+  injected: boolean;
+}
+
+/**
+ * A resolved input ready to be opened or expanded in list order.
+ */
+type PreparedItem =
+  | { type: 'file'; file: string; size: number }
+  | { type: 'dir'; files: string[] }
+  | { type: 'stream'; stream: Readable; size: number | undefined };
+
+/**
+ * Wraps the result of preparing an input so parallel failures are captured
+ * and reported in input order without triggering unhandled rejections.
+ */
+type OpenOutcome =
+  | { ok: true; value: PreparedItem }
+  | { ok: false; err: Error };
 
 /**
  * Returns true if obj is a readable stream.
@@ -27,45 +46,58 @@ const isReadableStream = (obj: unknown): obj is Readable => {
   );
 };
 
-const inferStreamSize = (stream: Readable): Promise<number | undefined> => {
+/**
+ * Infers a stream's length when that information is cheap and reliable.
+ * `fs.ReadStream` lengths come from the file size, adjusted for any
+ * `start`/`end` range. HTTP responses can use `Content-Length`.
+ */
+const inferStreamSize = async (
+  stream: Readable,
+): Promise<number | undefined> => {
   if (stream instanceof fs.ReadStream) {
-    if (stream.bytesRead > 0 || !stream.path) return Promise.resolve(undefined);
+    // A partially read stream no longer represents its full file.
+    if (stream.bytesRead > 0 || !stream.path) return undefined;
 
-    return new Promise((resolve) => {
-      fs.stat(stream.path, (err, stat) => {
-        if (err || !stat.isFile()) {
-          resolve(undefined);
-          return;
-        }
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(stream.path);
+    } catch {
+      return undefined;
+    }
+    if (!stat.isFile()) return undefined;
 
-        const range = stream as fs.ReadStream & {
-          start?: number;
-          end?: number;
-        };
-        const start = typeof range.start === 'number' ? range.start : 0;
-        const end = Number.isFinite(range.end)
-          ? (range.end as number)
-          : stat.size - 1;
-        resolve(Math.max(0, Math.min(end, stat.size - 1) - start + 1));
-      });
-    });
+    const range = stream as fs.ReadStream & {
+      start?: number;
+      end?: number;
+    };
+    const start = typeof range.start === 'number' ? range.start : 0;
+    const end = Number.isFinite(range.end)
+      ? (range.end as number)
+      : stat.size - 1;
+    return Math.max(0, Math.min(end, stat.size - 1) - start + 1);
   }
 
   if (stream instanceof IncomingMessage) {
     const header = stream.headers['content-length'];
     if (typeof header === 'string') {
       const length = Number.parseInt(header, 10);
-      if (Number.isInteger(length) && length >= 0)
-        return Promise.resolve(length);
+      if (Number.isInteger(length) && length >= 0) return length;
     }
   }
 
-  return Promise.resolve(undefined);
+  return undefined;
 };
 
 const sliceData = (data: Buffer | string, start?: number, end?: number) =>
   typeof data === 'string' ? data.slice(start, end) : data.subarray(start, end);
 
+/**
+ * Concatenates files, directories, and readable streams into a single Readable.
+ *
+ * Inputs are prepared in parallel (`_statQueue`), consumed in strict input
+ * order (`_pending`, with directories expanded in place), and opened through a
+ * concurrency-limited stream queue (`_streamQueue`).
+ */
 class Kat extends Readable {
   static Kat = Kat;
   static default = Kat;
@@ -75,7 +107,11 @@ class Kat extends Readable {
   public bytesRead: number;
   public pos: number;
   private _sized: number;
-  private _openQueue: OpenQueue;
+  private _statQueue: Queue<PendingItem, OpenOutcome>;
+  private _streamQueue: Queue<Exclude<PreparedItem, { type: 'dir' }>>;
+  private _pending: Array<Promise<OpenOutcome>> = [];
+  private _processing = false;
+  private _generation = 0;
   private _queue: StreamData[];
   private _files: KatFile[];
   private _totalFiles: number;
@@ -143,54 +179,16 @@ class Kat extends Readable {
     this.bytesRead = 0;
     this.pos = 0;
     this._sized = 0;
-
-    // A queue for opening and reading a file's stats.
-    const kat = this;
-    this._openQueue = new Queue2(
-      function worker1(
-        this: Queue2.Worker1Context,
-        file: string | Readable,
-        callback: (
-          err?: Error | null,
-          isFile?: boolean,
-          resFile?: string | Readable,
-          size?: number,
-        ) => void,
-      ) {
-        kat._openWorker(this, file, callback);
-      },
-      (
-        isFile: boolean,
-        file: string | Readable,
-        size: number | undefined,
-        callback: () => void,
-      ) => {
-        if (!file) {
-          callback();
-        } else if (isFile) {
-          this._addFile(file as string, size as number, callback);
-        } else {
-          this._addStream(file as Readable, size, callback);
-        }
-      },
+    // Two concurrency-limited queues: one for parallel stat/readdir/length
+    // inference, and one to cap how many streams stay open simultaneously.
+    this._statQueue = new Queue<PendingItem, OpenOutcome>(
+      (item) => this._prepareItem(item),
       this.options.concurrency,
     );
-
-    this._openQueue.on('error', (err: Error) => {
-      if (!this.options.continueOnErr) {
-        this._cleanup();
-      }
-      this.emit('error', err);
-    });
-
-    this._openQueue.on('drain', () => {
-      process.nextTick(() => {
-        if (this.options.autoEnd && this._openQueue.active === 0) {
-          this._end();
-        }
-      });
-    });
-
+    this._streamQueue = new Queue<Exclude<PreparedItem, { type: 'dir' }>>(
+      (item) => this._openPrepared(item),
+      this.options.concurrency,
+    );
     this._queue = [];
     this._files = [];
     this._totalFiles = 0;
@@ -201,64 +199,119 @@ class Kat extends Readable {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Input preparation and ordered opening
+  // ---------------------------------------------------------------------------
+
   /**
-   * Worker function for opening and statting a file/stream.
-   *
-   * @param context Queue worker context with inject method.
+   * Stats a path or inspects a stream, capturing errors into an OpenOutcome
+   * so they are surfaced in input order.
    */
-  private _openWorker(
-    context: Queue2.Worker1Context,
-    file: string | Readable,
-    callback: (
-      err?: Error | null,
-      isFile?: boolean,
-      resFile?: string | Readable,
-      size?: number,
-    ) => void,
-  ): void {
-    if (typeof file === 'string') {
-      fs.stat(file, (err, stat) => {
-        if (err) {
-          return callback(err);
+  private async _prepareItem(item: PendingItem): Promise<OpenOutcome> {
+    try {
+      const { file, injected } = item;
+      if (typeof file === 'string') {
+        return { ok: true, value: await this._preparePath(file, injected) };
+      }
+      if (isReadableStream(file)) {
+        const size = await this._openStream(file);
+        return { ok: true, value: { type: 'stream', stream: file, size } };
+      }
+      throw new Error(`Invalid argument given: ${file}`);
+    } catch (err) {
+      return { ok: false, err: err as Error };
+    }
+  }
+
+  /**
+   * Opens a prepared file or stream and holds a `_streamQueue` slot until
+   * it finishes reading.
+   */
+  private _openPrepared(
+    item: Exclude<PreparedItem, { type: 'dir' }>,
+  ): Promise<void> {
+    return new Promise<void>((resolve) => {
+      if (item.type === 'file') {
+        this._addFile(item.file, item.size, resolve);
+      } else {
+        this._addStream(item.stream, item.size, resolve);
+      }
+    });
+  }
+
+  /**
+   * Drains `_pending` in strict FIFO order, expanding directories in place and
+   * forwarding ready files/streams to `_streamQueue`.
+   */
+  private async _processPending(): Promise<void> {
+    if (this._processing) return;
+    this._processing = true;
+    const gen = this._generation;
+
+    while (this._pending.length > 0 && gen === this._generation) {
+      const outcome = await (this._pending.shift() as Promise<OpenOutcome>);
+      if (gen !== this._generation) return;
+      if (!outcome.ok) {
+        if (!this.options.continueOnErr) {
+          this._cleanup();
         }
-
-        if (stat.isFile()) {
-          if (!context.injected && !this.options.allowFiles) {
-            return callback(new Error('Cannot add files'));
-          }
-
-          callback(null, true, file, stat.size);
-        } else if (stat.isDirectory()) {
-          if (!this.options.allowDirs) {
-            return callback(new Error('Cannot add directories'));
-          }
-
-          fs.readdir(file, (readdirErr, dirFiles) => {
-            if (readdirErr) {
-              return callback(readdirErr);
-            }
-            if (!dirFiles.length) {
-              return callback();
-            }
-
-            const sorted = dirFiles.sort().map((f) => path.join(file, f));
-            context.inject(sorted);
-          });
-        } else {
-          callback(new Error('Path given must be either a file or directory'));
+        this.emit('error', outcome.err);
+        continue;
+      }
+      if (outcome.value.type === 'dir') {
+        // Prepare directory entries in parallel and splice them at the front
+        // so subdirectory contents stay in place before later inputs.
+        if (outcome.value.files.length > 0) {
+          this._pending.unshift(
+            ...outcome.value.files.map((file) =>
+              this._statQueue.push({ file, injected: true }),
+            ),
+          );
         }
-      });
-    } else if (isReadableStream(file)) {
+      } else {
+        void this._streamQueue.push(outcome.value);
+      }
+    }
+
+    this._processing = false;
+    await this._streamQueue.drain();
+    if (gen !== this._generation) return;
+
+    // Defer auto-ending to the next tick so callers can still `add()` more
+    // inputs synchronously after the last stream finishes.
+    process.nextTick(() => {
+      if (
+        gen === this._generation &&
+        this.options.autoEnd &&
+        this._pending.length === 0 &&
+        !this._processing &&
+        this._streamQueue.running() === 0 &&
+        this._streamQueue.length() === 0
+      ) {
+        this._end();
+      }
+    });
+  }
+
+  /**
+   * Validates stream permissions and infers length while guarding against
+   * errors emitted before the stream is attached to the read pipeline.
+   */
+  private _openStream(file: Readable): Promise<number | undefined> {
+    return new Promise((resolve, reject) => {
       process.nextTick(() => {
         if (!this.options.allowStreams) {
-          return callback(new Error('Cannot add streams'));
+          reject(new Error('Cannot add streams'));
+          return;
         }
 
         let settled = false;
         const onEarlyError = (err: Error) => {
           settled = true;
+          // Keep a no-op error listener so subsequent errors on the failed
+          // stream do not become uncaught exceptions.
           file.on('error', () => undefined);
-          callback(err);
+          reject(err);
         };
         file.once('error', onEarlyError);
 
@@ -266,12 +319,41 @@ class Kat extends Readable {
           if (settled) return;
           settled = true;
           file.removeListener('error', onEarlyError);
-          callback(null, false, file, size);
+          resolve(size);
         });
       });
-    } else {
-      callback(new Error(`Invalid argument given: ${file}`));
+    });
+  }
+
+  /**
+   * Stats a filesystem path, returning file metadata or sorted directory
+   * entries for in-place expansion.
+   */
+  private async _preparePath(
+    file: string,
+    injected: boolean,
+  ): Promise<PreparedItem> {
+    const stat = await fs.promises.stat(file);
+
+    if (stat.isFile()) {
+      if (!injected && !this.options.allowFiles) {
+        throw new Error('Cannot add files');
+      }
+      return { type: 'file', file, size: stat.size };
     }
+
+    if (stat.isDirectory()) {
+      if (!this.options.allowDirs) {
+        throw new Error('Cannot add directories');
+      }
+      const dirFiles = await fs.promises.readdir(file);
+      return {
+        type: 'dir',
+        files: dirFiles.sort().map((f) => path.join(file, f)),
+      };
+    }
+
+    throw new Error('Path given must be either a file or directory');
   }
 
   /**
@@ -282,8 +364,9 @@ class Kat extends Readable {
       throw new Error('Cannot add any more files');
     }
     for (const file of args) {
-      this._openQueue.push(file);
+      this._pending.push(this._statQueue.push({ file, injected: false }));
     }
+    void this._processPending();
   }
 
   /**
@@ -635,7 +718,11 @@ class Kat extends Readable {
     this.readable = false;
     delete this._current;
     delete this._waiting;
-    this._openQueue.die();
+    this._generation++;
+    this._pending = [];
+    this._processing = false;
+    this._statQueue.clear();
+    this._streamQueue.clear();
 
     this._queue.forEach((data) => {
       data.cleanup?.();
