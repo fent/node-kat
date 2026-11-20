@@ -61,44 +61,45 @@ describe('Add a stream that emits an error', () => {
   it('Handles a stream error while inferring length', (done) => {
     const kat = new Kat();
     const stream = fs.createReadStream(file1);
-    const originalStat = fs.stat;
-    let statCallback:
-      | ((err: Error | null, stat?: fs.Stats) => void)
-      | undefined;
+    const originalStat = fs.promises.stat;
+    let resolveStat: ((stat: fs.Stats) => void) | undefined;
 
-    (
-      fs as unknown as {
-        stat: (
-          file: fs.PathLike,
-          callback: (err: Error | null, stat?: fs.Stats) => void,
-        ) => void;
-      }
-    ).stat = (_file, callback) => {
-      statCallback = callback;
-    };
+    fs.promises.stat = (() =>
+      new Promise<fs.Stats>((resolve) => {
+        resolveStat = resolve;
+      })) as unknown as typeof fs.promises.stat;
 
-    (
-      kat as unknown as {
-        _openWorker: (
-          context: { injected: boolean; inject: (list: string[]) => void },
-          file: string | fs.ReadStream,
-          callback: (err?: Error | null) => void,
-        ) => void;
-      }
-    )._openWorker(
-      { injected: false, inject: () => undefined },
-      stream,
-      (err?: Error | null) => {
-        (fs as unknown as { stat: typeof fs.stat }).stat = originalStat;
-        assert.equal(err?.message, 'early');
-        statCallback?.(null, { isFile: () => true, size: 6 } as fs.Stats);
-        stream.emit('error', new Error('again'));
-        stream.destroy();
-        done();
-      },
-    );
+    kat.on('error', (err: Error) => {
+      fs.promises.stat = originalStat;
+      assert.equal(err.message, 'early');
+      resolveStat?.({ isFile: () => true, size: 6 } as fs.Stats);
+      stream.emit('error', new Error('again'));
+      stream.destroy();
+      done();
+    });
 
+    kat.add(stream);
     setTimeout(() => stream.emit('error', new Error('early')), 0);
+  });
+
+  it('Ignores resolved stream open after destroy()', async () => {
+    const kat = new Kat();
+    const stream = fs.createReadStream(file1);
+    const originalStat = fs.promises.stat;
+    let resolveStat!: (stat: fs.Stats) => void;
+
+    fs.promises.stat = (() =>
+      new Promise<fs.Stats>((resolve) => {
+        resolveStat = resolve;
+      })) as unknown as typeof fs.promises.stat;
+
+    kat.add(stream);
+    await new Promise((resolve) => setImmediate(resolve));
+    kat.destroy();
+    fs.promises.stat = originalStat;
+    resolveStat({ isFile: () => true, size: 6 } as fs.Stats);
+    await new Promise((resolve) => setImmediate(resolve));
+    stream.destroy();
   });
 
   it('Kat emits an error from an already added stream', (done) => {
