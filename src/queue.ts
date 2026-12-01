@@ -1,33 +1,33 @@
-export type WorkerFn<T, R = void> = (data: T) => Promise<R> | R;
-
-interface Task<T, R> {
-  data: T;
-  resolve: (value: R) => void;
+interface Task {
+  fn: () => Promise<unknown> | unknown;
+  resolve: (value: unknown) => void;
   reject: (err: unknown) => void;
 }
 
 /**
- * A concurrency-limited async queue.
+ * A concurrency-limited async task queue.
  */
-export default class Queue<T, R = void> {
-  private _worker: WorkerFn<T, R>;
+export default class Queue {
   private _concurrency: number;
   private _workers = 0;
-  private _tasks: Array<Task<T, R>> = [];
+  private _tasks: Task[] = [];
   private _drainWaiters: Array<() => void> = [];
   private _generation = 0;
 
-  constructor(worker: WorkerFn<T, R>, concurrency: number) {
-    this._worker = worker;
+  constructor(concurrency: number) {
     this._concurrency = concurrency;
   }
 
   /**
-   * Queues a task and resolves with the worker's return value.
+   * Queues an async task and resolves with its return value.
    */
-  push(data: T): Promise<R> {
+  run<R = void>(fn: () => Promise<R> | R): Promise<R> {
     return new Promise<R>((resolve, reject) => {
-      this._tasks.push({ data, resolve, reject });
+      this._tasks.push({
+        fn,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      });
       this._processNext();
     });
   }
@@ -72,7 +72,7 @@ export default class Queue<T, R = void> {
       if (!task) break;
       this._workers++;
       Promise.resolve()
-        .then(() => this._worker(task.data))
+        .then(() => task.fn())
         .then(task.resolve, task.reject)
         .finally(() => {
           if (gen !== this._generation) return;

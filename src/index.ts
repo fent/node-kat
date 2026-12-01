@@ -94,9 +94,9 @@ const sliceData = (data: Buffer | string, start?: number, end?: number) =>
 /**
  * Concatenates files, directories, and readable streams into a single Readable.
  *
- * Inputs are prepared in parallel (`_statQueue`), consumed in strict input
- * order (`_pending`, with directories expanded in place), and opened through a
- * concurrency-limited stream queue (`_streamQueue`).
+ * Inputs are prepared in parallel, consumed in strict input order (`_pending`,
+ * with directories expanded in place), and opened through a single shared
+ * concurrency-limited queue (`_pool`).
  */
 class Kat extends Readable {
   static Kat = Kat;
@@ -107,8 +107,7 @@ class Kat extends Readable {
   public bytesRead: number;
   public pos: number;
   private _sized: number;
-  private _statQueue: Queue<PendingItem, OpenOutcome>;
-  private _streamQueue: Queue<Exclude<PreparedItem, { type: 'dir' }>>;
+  private _pool: Queue;
   private _pending: Array<Promise<OpenOutcome>> = [];
   private _processing = false;
   private _generation = 0;
@@ -179,16 +178,9 @@ class Kat extends Readable {
     this.bytesRead = 0;
     this.pos = 0;
     this._sized = 0;
-    // Two concurrency-limited queues: one for parallel stat/readdir/length
-    // inference, and one to cap how many streams stay open simultaneously.
-    this._statQueue = new Queue<PendingItem, OpenOutcome>(
-      (item) => this._prepareItem(item),
-      this.options.concurrency,
-    );
-    this._streamQueue = new Queue<Exclude<PreparedItem, { type: 'dir' }>>(
-      (item) => this._openPrepared(item),
-      this.options.concurrency,
-    );
+    // Single concurrency-limited queue shared by stat/readdir/length inference
+    // and concurrently open streams.
+    this._pool = new Queue(this.options.concurrency);
     this._queue = [];
     this._files = [];
     this._totalFiles = 0;
@@ -224,7 +216,7 @@ class Kat extends Readable {
   }
 
   /**
-   * Opens a prepared file or stream and holds a `_streamQueue` slot until
+   * Opens a prepared file or stream and holds a `_pool` slot until
    * it finishes reading.
    */
   private _openPrepared(
@@ -241,7 +233,7 @@ class Kat extends Readable {
 
   /**
    * Drains `_pending` in strict FIFO order, expanding directories in place and
-   * forwarding ready files/streams to `_streamQueue`.
+   * scheduling ready files/streams onto `_pool`.
    */
   private async _processPending(): Promise<void> {
     if (this._processing) return;
@@ -264,17 +256,18 @@ class Kat extends Readable {
         if (outcome.value.files.length > 0) {
           this._pending.unshift(
             ...outcome.value.files.map((file) =>
-              this._statQueue.push({ file, injected: true }),
+              this._pool.run(() => this._prepareItem({ file, injected: true })),
             ),
           );
         }
       } else {
-        void this._streamQueue.push(outcome.value);
+        const prepared = outcome.value;
+        void this._pool.run(() => this._openPrepared(prepared));
       }
     }
 
     this._processing = false;
-    await this._streamQueue.drain();
+    await this._pool.drain();
     if (gen !== this._generation) return;
 
     // Defer auto-ending to the next tick so callers can still `add()` more
@@ -285,8 +278,8 @@ class Kat extends Readable {
         this.options.autoEnd &&
         this._pending.length === 0 &&
         !this._processing &&
-        this._streamQueue.running() === 0 &&
-        this._streamQueue.length() === 0
+        this._pool.running() === 0 &&
+        this._pool.length() === 0
       ) {
         this._end();
       }
@@ -364,7 +357,9 @@ class Kat extends Readable {
       throw new Error('Cannot add any more files');
     }
     for (const file of args) {
-      this._pending.push(this._statQueue.push({ file, injected: false }));
+      this._pending.push(
+        this._pool.run(() => this._prepareItem({ file, injected: false })),
+      );
     }
     void this._processPending();
   }
@@ -721,8 +716,7 @@ class Kat extends Readable {
     this._generation++;
     this._pending = [];
     this._processing = false;
-    this._statQueue.clear();
-    this._streamQueue.clear();
+    this._pool.clear();
 
     this._queue.forEach((data) => {
       data.cleanup?.();
