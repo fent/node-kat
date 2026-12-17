@@ -11,6 +11,7 @@ export default class Queue {
   private _concurrency: number;
   private _workers = 0;
   private _tasks: Task[] = [];
+  private _head = 0;
   private _drainWaiters: Array<() => void> = [];
   private _generation = 0;
 
@@ -36,7 +37,7 @@ export default class Queue {
    * Resolves once all queued and running tasks have completed.
    */
   drain(): Promise<void> {
-    if (this._tasks.length === 0 && this._workers === 0) {
+    if (this._head === this._tasks.length && this._workers === 0) {
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
@@ -51,6 +52,7 @@ export default class Queue {
   clear(): void {
     this._generation++;
     this._tasks = [];
+    this._head = 0;
     this._workers = 0;
     const waiters = this._drainWaiters;
     this._drainWaiters = [];
@@ -58,7 +60,7 @@ export default class Queue {
   }
 
   length(): number {
-    return this._tasks.length;
+    return this._tasks.length - this._head;
   }
 
   running(): number {
@@ -67,24 +69,40 @@ export default class Queue {
 
   private _processNext(): void {
     const gen = this._generation;
-    while (this._workers < this._concurrency) {
-      const task = this._tasks.shift();
-      if (!task) break;
+    while (
+      this._workers < this._concurrency &&
+      this._head < this._tasks.length
+    ) {
+      const task = this._tasks[this._head];
+      this._tasks[this._head++] = undefined as unknown as Task;
+      if (this._head * 2 >= this._tasks.length) {
+        this._tasks = this._tasks.slice(this._head);
+        this._head = 0;
+      }
       this._workers++;
+      const finish = () => {
+        if (gen !== this._generation) return;
+        this._workers--;
+        if (this._head < this._tasks.length) {
+          this._processNext();
+        } else if (this._workers === 0) {
+          const waiters = this._drainWaiters;
+          this._drainWaiters = [];
+          for (const resolve of waiters) resolve();
+        }
+      };
       Promise.resolve()
-        .then(() => task.fn())
-        .then(task.resolve, task.reject)
-        .finally(() => {
-          if (gen !== this._generation) return;
-          this._workers--;
-          if (this._tasks.length > 0) {
-            this._processNext();
-          } else if (this._workers === 0) {
-            const waiters = this._drainWaiters;
-            this._drainWaiters = [];
-            for (const resolve of waiters) resolve();
-          }
-        });
+        .then(task.fn)
+        .then(
+          (value) => {
+            task.resolve(value);
+            finish();
+          },
+          (err) => {
+            task.reject(err);
+            finish();
+          },
+        );
     }
   }
 }
