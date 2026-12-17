@@ -109,9 +109,11 @@ class Kat extends Readable {
   private _sized: number;
   private _pool: Queue;
   private _pending: Array<Promise<OpenOutcome>> = [];
+  private _pendingHead = 0;
   private _processing = false;
   private _generation = 0;
   private _queue: StreamData[];
+  private _queueHead = 0;
   private _files: KatFile[];
   private _totalFiles: number;
   private _skip?: boolean;
@@ -240,8 +242,18 @@ class Kat extends Readable {
     this._processing = true;
     const gen = this._generation;
 
-    while (this._pending.length > 0 && gen === this._generation) {
-      const outcome = await (this._pending.shift() as Promise<OpenOutcome>);
+    while (
+      this._pendingHead < this._pending.length &&
+      gen === this._generation
+    ) {
+      const nextPending = this._pending[this._pendingHead];
+      this._pending[this._pendingHead++] =
+        undefined as unknown as Promise<OpenOutcome>;
+      if (this._pendingHead * 2 >= this._pending.length) {
+        this._pending = this._pending.slice(this._pendingHead);
+        this._pendingHead = 0;
+      }
+      const outcome = await nextPending;
       if (gen !== this._generation) return;
       if (!outcome.ok) {
         if (!this.options.continueOnErr) {
@@ -251,14 +263,16 @@ class Kat extends Readable {
         continue;
       }
       if (outcome.value.type === 'dir') {
-        // Prepare directory entries in parallel and splice them at the front
+        // Prepare directory entries in parallel and place them at the front
         // so subdirectory contents stay in place before later inputs.
         if (outcome.value.files.length > 0) {
-          this._pending.unshift(
-            ...outcome.value.files.map((file) =>
-              this._pool.run(() => this._prepareItem({ file, injected: true })),
-            ),
+          const expanded = outcome.value.files.map((file) =>
+            this._pool.run(() => this._prepareItem({ file, injected: true })),
           );
+          this._pending = expanded.concat(
+            this._pending.slice(this._pendingHead),
+          );
+          this._pendingHead = 0;
         }
       } else {
         const prepared = outcome.value;
@@ -276,7 +290,7 @@ class Kat extends Readable {
       if (
         gen === this._generation &&
         this.options.autoEnd &&
-        this._pending.length === 0 &&
+        this._pendingHead === this._pending.length &&
         !this._processing &&
         this._pool.running() === 0 &&
         this._pool.length() === 0
@@ -526,14 +540,16 @@ class Kat extends Readable {
       // Check if Kat has ended.
       if (this._ended) {
         this._end();
-      } else {
-        const next = this._queue.shift();
-
-        if (next) {
-          this._addCurrentStream(next);
-        } else {
-          delete this._current;
+      } else if (this._queueHead < this._queue.length) {
+        const next = this._queue[this._queueHead];
+        this._queue[this._queueHead++] = undefined as unknown as StreamData;
+        if (this._queueHead * 2 >= this._queue.length) {
+          this._queue = this._queue.slice(this._queueHead);
+          this._queueHead = 0;
         }
+        this._addCurrentStream(next);
+      } else {
+        delete this._current;
       }
     };
 
@@ -715,13 +731,15 @@ class Kat extends Readable {
     delete this._waiting;
     this._generation++;
     this._pending = [];
+    this._pendingHead = 0;
     this._processing = false;
     this._pool.clear();
 
-    this._queue.forEach((data) => {
-      data.cleanup?.();
-    });
+    for (let i = this._queueHead; i < this._queue.length; i++) {
+      this._queue[i].cleanup?.();
+    }
     this._queue = [];
+    this._queueHead = 0;
   }
 
   /**
